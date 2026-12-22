@@ -10,7 +10,7 @@
 - `cf r2 ...` for R2 buckets, credentials, and Logpush helpers
 - `cf profiles ...` for local API profile discovery
 - `cf wrangler ...` for local Wrangler auth snapshot and switching
-- `cf doctor` for env/keychain resolution checks
+- `cf doctor` for env/keychain resolution checks, with secrets masked
 
 ## Key Behaviors
 

@@ -2,6 +2,10 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"strings"
 	"testing"
 )
@@ -191,5 +195,209 @@ func TestDNSRecordJSONPreservesStructuredSRVData(t *testing.T) {
 func TestParseDNSUint16RejectsTrailingText(t *testing.T) {
 	if _, err := parseDNSUint16("SRV port", "5060oops"); err == nil {
 		t.Fatal("expected trailing text to be rejected")
+	}
+}
+
+// isolateCLI keeps a test away from the real keychain, profile registry and network:
+// with an empty PATH the `security` command cannot be found.
+func isolateCLI(t *testing.T, env map[string]string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("PATH", "")
+	for _, name := range []string{"AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+		t.Setenv(name, "")
+	}
+	for _, entry := range os.Environ() {
+		name, _, _ := strings.Cut(entry, "=")
+		if strings.HasPrefix(name, "CF_") || strings.HasPrefix(name, "CLOUDFLARE_") {
+			t.Setenv(name, "")
+		}
+	}
+	for name, value := range env {
+		t.Setenv(name, value)
+	}
+	stubCloudflare(t, func(r *http.Request) string {
+		t.Errorf("unexpected request to %s", r.URL)
+		return `{"success":false}`
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func stubCloudflare(t *testing.T, respond func(*http.Request) string) {
+	t.Helper()
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+	http.DefaultTransport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{},
+			Body:       io.NopCloser(strings.NewReader(respond(r))),
+			Request:    r,
+		}, nil
+	})
+}
+
+// runCLI runs a command that is expected to succeed and returns what it printed.
+func runCLI(t *testing.T, args ...string) string {
+	t.Helper()
+	originalArgs := os.Args
+	defer func() { os.Args = originalArgs }()
+	os.Args = append([]string{"cf"}, args...)
+	return captureStdout(t, main)
+}
+
+func captureStdout(t *testing.T, run func()) string {
+	t.Helper()
+	original := os.Stdout
+	defer func() { os.Stdout = original }()
+
+	reader, writer, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	os.Stdout = writer
+	run()
+	writer.Close()
+	output, err := io.ReadAll(reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(output)
+}
+
+func TestDoctorNeverPrintsAFullSecret(t *testing.T) {
+	plain := map[string]string{
+		"CF_DOMAIN":               "made-up.example",
+		"CF_ZONE_ID":              "made-up-zone-id",
+		"CF_ACCOUNT_ID":           "made-up-account-id",
+		"CF_R2_LOG_BUCKET":        "made-up-bucket",
+		"CF_WORKERS_LOGPUSH_PATH": "made-up/path",
+	}
+	secretNames := []string{"CF_API_TOKEN", "CF_BOOTSTRAP_TOKEN", "CF_R2_SECRET_ACCESS_KEY"}
+
+	for _, length := range []int{1, 5, 10, 11, 12, 16, 31, 32, 40, 64} {
+		t.Run(fmt.Sprintf("length %d", length), func(t *testing.T) {
+			env := map[string]string{"CF_R2_ACCESS_KEY_ID": "made-up-key-id"}
+			for name, value := range plain {
+				env[name] = value
+			}
+			secrets := map[string]string{}
+			for i, name := range secretNames {
+				// Capitals appear in no label or plain value, so any match is a leak.
+				value := strings.Repeat(string(rune('X'+i))+"QJ7", 16)[:length]
+				secrets[name], env[name] = value, value
+			}
+			isolateCLI(t, env)
+
+			output := runCLI(t, "doctor", "--profile", "made-up-profile")
+			for name, value := range secrets {
+				if strings.Contains(output, value) {
+					t.Errorf("doctor printed the full value of %s:\n%s", name, output)
+				}
+				if length < 32 && strings.Contains(output, value[:1]) {
+					t.Errorf("doctor printed part of the short secret %s:\n%s", name, output)
+				}
+			}
+			for name, value := range plain {
+				if !strings.Contains(output, ": "+value+"\n") {
+					t.Errorf("doctor no longer shows %s in plain text:\n%s", name, output)
+				}
+			}
+			if !strings.Contains(output, "profile: made-up-profile\n") {
+				t.Errorf("doctor no longer shows the profile:\n%s", output)
+			}
+		})
+	}
+}
+
+func TestReportResolutionMasksUnlessDeclaredPlain(t *testing.T) {
+	var undeclared sensitivity
+	for _, kind := range []sensitivity{undeclared, secretValue, sensitivity(99)} {
+		if got := captureStdout(t, func() {
+			reportResolution("harmless label", kind, func() (string, error) { return "MADEUPSECRET", nil })
+		}); strings.Contains(got, "MADEUP") {
+			t.Errorf("sensitivity %d printed the value: %s", kind, got)
+		}
+	}
+}
+
+func TestRedactDestinationConfHidesEveryUnknownParameter(t *testing.T) {
+	got := redactDestinationConf("r2://bucket/path/{DATE}?account-id=acct&access-key-id=KEYID&secret-access-key=SECRETONE&Secret-Access-Key=SECRETTWO&session-token=SECRETTHREE&SECRETFOUR")
+	want := "r2://bucket/path/{DATE}?account-id=acct&access-key-id=REDACTED&secret-access-key=REDACTED&Secret-Access-Key=REDACTED&session-token=REDACTED&REDACTED"
+	if got != want {
+		t.Fatalf("unexpected redaction:\n got %s\nwant %s", got, want)
+	}
+	if got := redactDestinationConf("r2://bucket/path"); got != "r2://bucket/path" {
+		t.Fatalf("expected a destination without parameters to stay readable, got %s", got)
+	}
+}
+
+func madeUpLogpushEnv() map[string]string {
+	return map[string]string{
+		"CF_API_TOKEN":            "made-up-api-token",
+		"CF_ACCOUNT_ID":           "made-up-account-id",
+		"CF_R2_LOG_BUCKET":        "made-up-bucket",
+		"CF_R2_ACCESS_KEY_ID":     "made-up-key-id",
+		"CF_R2_SECRET_ACCESS_KEY": "MADE/UP+SECRET",
+		"CF_WORKERS_LOGPUSH_PATH": "made-up/path",
+	}
+}
+
+func TestLogpushErrorDoesNotEchoTheSecretKey(t *testing.T) {
+	isolateCLI(t, madeUpLogpushEnv())
+	stubCloudflare(t, func(r *http.Request) string {
+		if r.Method == http.MethodGet {
+			return `{"success":true,"result":[]}`
+		}
+		var sent struct {
+			DestinationConf string `json:"destination_conf"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
+			t.Error(err)
+		}
+		if !strings.Contains(sent.DestinationConf, "secret-access-key=MADE%2FUP%2BSECRET") {
+			t.Errorf("the request must still carry the real key, got %s", sent.DestinationConf)
+		}
+		message, _ := json.Marshal("cannot write to " + sent.DestinationConf + " with key MADE/UP+SECRET")
+		return fmt.Sprintf(`{"success":false,"errors":[{"code":10000,"message":%s}]}`, message)
+	})
+
+	_, err := ensureWorkerLogpushR2Job("made-up-api-token", "made-up-account-id", "made-up-worker")
+	if err == nil {
+		t.Fatal("expected the rejected job to return an error")
+	}
+	if strings.Contains(err.Error(), "MADE") {
+		t.Fatalf("the error contains the secret key: %s", err)
+	}
+	if !strings.Contains(err.Error(), "cannot write to r2://made-up-bucket/") || !hasAPIErrorCode(err, 10000) {
+		t.Fatalf("the error lost its explanation or its code: %s", err)
+	}
+}
+
+func TestLogpushSetupDoesNotPrintTheSecretKey(t *testing.T) {
+	isolateCLI(t, madeUpLogpushEnv())
+	stubCloudflare(t, func(r *http.Request) string {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/workers/scripts"):
+			return `{"success":true,"result":[{"id":"made-up-worker"}]}`
+		case strings.HasSuffix(r.URL.Path, "/logpush/jobs") && r.Method == http.MethodGet:
+			return `{"success":true,"result":[]}`
+		case strings.HasSuffix(r.URL.Path, "/logpush/jobs"):
+			body, _ := io.ReadAll(r.Body)
+			return fmt.Sprintf(`{"success":true,"result":%s}`, body)
+		default:
+			return `{"success":true,"result":{}}`
+		}
+	})
+
+	output := runCLI(t, "workers", "logs", "sink", "setup-r2", "made-up-worker", "--profile", "made-up-profile")
+	if !strings.Contains(output, "destination=r2://made-up-bucket/made-up/path/") {
+		t.Fatalf("expected the destination to be shown:\n%s", output)
+	}
+	if strings.Contains(output, "MADE") || strings.Contains(output, "made-up-api-token") {
+		t.Fatalf("setup printed a secret:\n%s", output)
 	}
 }

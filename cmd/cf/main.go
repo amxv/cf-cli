@@ -649,16 +649,16 @@ record is inserted so multiple SRV records can coexist at the same name.`,
 		Use:   "doctor",
 		Short: "Show which profile values resolve from environment or keychain",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			reportResolved("profile", profile)
-			reportSecretResolution("domain", resolveDomain)
-			reportSecretResolution("api token", resolveAPIToken)
-			reportSecretResolution("bootstrap token", resolveBootstrapToken)
-			reportSecretResolution("zone id", resolveZoneID)
-			reportSecretResolution("account id", resolveAccountID)
-			reportSecretResolution("workers log R2 bucket", resolveWorkerR2Bucket)
-			reportSecretResolution("workers log R2 access key id", resolveWorkerR2AccessKeyID)
-			reportSecretResolution("workers log R2 secret access key", resolveWorkerR2SecretAccessKey)
-			reportSecretResolution("workers log R2 path", func() (string, error) {
+			reportResolution("profile", plainValue, func() (string, error) { return profile, nil })
+			reportResolution("domain", plainValue, resolveDomain)
+			reportResolution("api token", secretValue, resolveAPIToken)
+			reportResolution("bootstrap token", secretValue, resolveBootstrapToken)
+			reportResolution("zone id", plainValue, resolveZoneID)
+			reportResolution("account id", plainValue, resolveAccountID)
+			reportResolution("workers log R2 bucket", plainValue, resolveWorkerR2Bucket)
+			reportResolution("workers log R2 access key id", plainValue, resolveWorkerR2AccessKeyID)
+			reportResolution("workers log R2 secret access key", secretValue, resolveWorkerR2SecretAccessKey)
+			reportResolution("workers log R2 path", plainValue, func() (string, error) {
 				return resolveWorkerR2Path("default")
 			})
 			return nil
@@ -2689,7 +2689,7 @@ func ensureWorkerLogpushR2Job(apiToken, accountID, workerName string) (*logpushJ
 
 	job, err := createLogpushJob(apiToken, accountID, payload)
 	if err != nil {
-		return nil, explainLogpushAccessError(err)
+		return nil, explainLogpushAccessError(redactAPIError(err, strings.TrimSpace(secretAccessKey)))
 	}
 	return job, nil
 }
@@ -3598,24 +3598,6 @@ func writeSecretToKeychain(service, value string) error {
 	return nil
 }
 
-func reportResolved(label, value string) {
-	fmt.Printf("✅ %s: %s\n", label, value)
-}
-
-func reportSecretResolution(label string, resolver func() (string, error)) {
-	value, err := resolver()
-	if err != nil {
-		fmt.Printf("❌ %s: %s\n", label, err)
-		return
-	}
-
-	redacted := value
-	if strings.Contains(label, "token") && len(value) > 10 {
-		redacted = value[:8] + "..." + value[len(value)-4:]
-	}
-	fmt.Printf("✅ %s: %s\n", label, redacted)
-}
-
 func resolveWorkerR2Bucket() (string, error) {
 	if strings.TrimSpace(workerR2Bucket) != "" {
 		return strings.TrimSpace(workerR2Bucket), nil
@@ -4182,23 +4164,4 @@ func emptyDash(value string) string {
 		return "-"
 	}
 	return value
-}
-
-func redactDestinationConf(value string) string {
-	redacted := value
-	for _, secretKey := range []string{"secret-access-key", "access-key-id"} {
-		needle := secretKey + "="
-		index := strings.Index(redacted, needle)
-		if index == -1 {
-			continue
-		}
-		start := index + len(needle)
-		end := strings.Index(redacted[start:], "&")
-		if end == -1 {
-			redacted = redacted[:start] + "REDACTED"
-			continue
-		}
-		redacted = redacted[:start] + "REDACTED" + redacted[start+end:]
-	}
-	return redacted
 }
