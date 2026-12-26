@@ -51,7 +51,7 @@ go build -o cf ./cmd/cf
 - default install directory: `~/.local/bin`
 - override install directory with `CF_INSTALL_DIR`
 - override binary name with `CF_BINARY_NAME`
-- supported installer targets: `linux` and `darwin`, `amd64` and `arm64`
+- supported installer targets: `linux` on `amd64` and `arm64`, and `darwin` on `arm64` (Apple silicon)
 
 ## Releases
 

@@ -62,14 +62,23 @@ require_cmd install
 
 if ! os="$(detect_os)"; then
   echo "Error: unsupported operating system: $(uname -s)" >&2
-  echo "Supported platforms: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64." >&2
+  echo "Supported platforms: linux/amd64, linux/arm64, darwin/arm64." >&2
   exit 1
 fi
 
 if ! arch="$(detect_arch)"; then
   echo "Error: unsupported architecture: $(uname -m)" >&2
-  echo "Supported platforms: linux/amd64, linux/arm64, darwin/amd64, darwin/arm64." >&2
+  echo "Supported platforms: linux/amd64, linux/arm64, darwin/arm64." >&2
   exit 1
+fi
+
+if [ "$os" = darwin ] && [ "$arch" = amd64 ]; then
+  # uname -m says x86_64 in a Rosetta terminal too, so ask for the chip itself.
+  if [ "$(PATH="$PATH:/usr/sbin" sysctl -n hw.optional.arm64 2>/dev/null)" != 1 ]; then
+    echo "$binary_name needs a Mac with Apple silicon." >&2
+    exit 1
+  fi
+  arch=arm64
 fi
 
 asset_name="${binary_name}-${os}-${arch}"
